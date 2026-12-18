@@ -124,13 +124,22 @@ expires_at, revoked_at, revoked_by, reason, approval_id
 - A user may hold several roles, including the same role in different branches.
 - Assignments are revoked, never deleted. A partial unique index prevents duplicate active grants
   for the same user/role/branch.
-- Sensitive grants (`admin`, `finance_officer`, `super_admin`) require an approved
-  `role_assignment_requests` row.
+- `roles.scope` is explicit: `customer = self`, staff roles = `branch`, `super_admin = global`. A
+  `self` assignment can never satisfy a branch predicate; a `global` role can never carry a branch.
+- Sensitive grants (`admin`, `finance_officer`, `super_admin`) require an approved, unexpired,
+  unused `role_assignment_requests` row. The decider must be a different active **global** Super
+  Admin at AAL2. Approvals expire after 7 days and are consumed once.
 - `admin + finance_officer` and `store_manager + finance_officer` are flagged high-risk and require
   Super Admin approval.
-- The last active Super Admin cannot be revoked.
-- No user can assign a role to themselves. The database trigger
-  `app.guard_user_role_assignment` enforces this for direct writes with a user JWT.
+- At least two active global Super Admins must remain. A transaction-scoped advisory lock prevents
+  concurrent revocations from reducing the count below two.
+- No user can assign a role to themselves. AAL2 is mandatory for every role change. The database
+  trigger `app.guard_user_role_assignment` enforces these rules for all writes, including direct
+  SQL and service-role attempts.
+- Assignment expiry is immutable; extend access by revoking and creating a new assignment.
+- All writes go through `app.request_role`, `app.decide_role_request`, `app.assign_role`,
+  `app.revoke_role` and `app.set_role_permission`. Direct `INSERT/UPDATE/DELETE` grants on the RBAC
+  tables have been revoked from `service_role`.
 
 ## 5. Branch model
 
@@ -185,15 +194,23 @@ when the server authorization layer lands. Until then they are UX only.
 Helpers live in the `app` schema (not exposed through PostgREST):
 
 - `app.current_roles()` – active role codes for `auth.uid()`.
-- `app.is_super_admin()` – active Super Admin assignment.
-- `app.has_cross_branch()` – active `access.cross_branch` grant.
+- `app.is_aal2()` – current JWT has AAL2; required by all staff/security paths.
+- `app.is_super_admin()` / `app.is_global_super_admin()` – active **global** Super Admin assignment.
+- `app.has_cross_branch()` – active `access.cross_branch` grant on a non-self role.
 - `app.has_permission(code, branch_id)` – branch-aware permission check. `branch_id = NULL` means a
-  global-only action.
+  global-only action; `self` scope never passes a branch predicate.
 - `app.has_permission_any_branch(code)` – for non-branch resources such as approval limits.
-- `app.can_access_branch(branch_id)`.
+- `app.can_access_branch(permission, branch_id)` – explicit permission + AAL2 + real branch gate.
+  The old untyped `app.can_access_branch(branch_id)` has been removed.
+- `app.can_access_repair_ticket(branch_id, assigned_technician_id)` – branch permission plus
+  assigned-ticket restriction for technicians; for use when `repairs` RLS is added.
+- `app.check_approval_limit(permission, amount_minor, branch_id, currency)` /
+  `app.assert_approval_limit(...)` – fail-closed limit checker for future refund flows.
+- `app.has_own_role(code)` – own-role UI helper replacing the arbitrary `public.has_role(uuid, role)`
+  membership probe, which is no longer executable by `authenticated`.
 
-All are `SECURITY DEFINER` with a fixed `search_path`. RLS policies never trust client-supplied
-roles or branch ids.
+All are `SECURITY DEFINER` with a fixed `search_path` where they read tables. RLS policies never
+trust client-supplied roles, branch ids or actor ids.
 
 Policy summary:
 
@@ -204,20 +221,35 @@ Policy summary:
 | `user_role_assignments` | Own rows; staff-wide at AAL2 with `staff.read` | No direct client writes |
 | `staff_profiles` | Own or staff in branch at AAL2 | `staff.manage` in branch at AAL2 |
 | `approval_limits` | Finance at AAL2; Super Admin | `permissions.manage` |
-| `role_assignment_requests` | Target user or approver in scope | Requesters insert; Super Admin decides |
-| `audit_logs` | Super Admin at AAL2 | Append-only; definer triggers only |
+| `role_assignment_requests` | Target user or approver in scope | RPCs only; independent Super Admin decision |
+| `audit_logs` | Super Admin at AAL2 | Append-only; definer triggers only; TRUNCATE blocked |
+
+`public.staff_customer_directory` is the masked customer read surface: phone is visible only to a
+global Super Admin or a global `customers.update` grant; branch staff see `NULL`. Direct profile
+reads remain for `/admin/users` compatibility until customer/order branch ownership is available.
 
 ## 9. Migration runbook
 
-Files:
+Files, in exact order:
 
-1. `20261028120000_auth_roles_profiles.sql` — prerequisite (`profiles`, `has_role`).
+1. `20261028120000_auth_roles_profiles.sql` — prerequisite (`profiles`, legacy `user_roles`).
 2. `20261109120000_rbac_schema.sql` — tables and constraints.
 3. `20261109121000_rbac_seed.sql` — roles, permissions, matrix, grant ceilings, conflicts.
-4. `20261109122000_rbac_access.sql` — helpers, RLS, audit triggers, role guard, legacy cutover.
+4. `20261109121500_rbac_legacy_backup.sql` — snapshot `user_roles` before the cutover.
+5. `20261109122000_rbac_access.sql` — base helpers, RLS, audit triggers, role guard, legacy cutover.
+6. `20261128120000_rbac_scope_hardening.sql` — `roles.scope`, AAL2, safe helpers, masked directory.
+7. `20261128121000_rbac_workflow_hardening.sql` — approval integrity, RPCs, service-role lockout,
+   quorum, expiry protection.
+8. `20261128122000_rbac_audit_and_integrity_hardening.sql` — full audit coverage, append-only
+   TRUNCATE guard, approval-limit structure, ticket helper, membership-oracle removal.
+9. `20261128123000_rbac_cutover_remediation.sql` — repair migrated staff rows using the snapshot.
+   Populate `public.user_roles_legacy.branch_id` and `mapped = true` for every legacy admin and
+   technician **before** this step; it fails closed otherwise.
 
-`20261028130000_require_aal2_for_roles.sql` is superseded: the RBAC access migration installs the
-AAL2 profile rules and replaces `user_roles`. Do not apply it after step 4.
+`20261028130000_require_aal2_for_roles.sql` is superseded: the RBAC access and hardening migrations
+install the AAL2 rules and replace `user_roles`. Apply it before step 2 only if it was not already
+applied; never apply it after step 5 because it targets the dropped `user_roles` table. See
+`docs/RBAC_MIGRATION_PLAN.md` for dependencies and rollback.
 
 Do **not** run these against production until:
 
@@ -237,21 +269,35 @@ select count(*) from public.role_permissions; -- 50 (super_admin) + role sets
 -- no direct client writes to assignments
 select has_table_privilege('authenticated', 'public.user_role_assignments', 'insert'); -- false
 
--- the old table is gone
-select to_regclass('public.user_roles');      -- null
+-- the old table is gone but the rollback snapshot remains
+select to_regclass('public.user_roles');           -- null
+select count(*) from public.user_roles_legacy;     -- preserved
+
+-- no silent global staff grants
+select count(*) from public.user_role_assignments ura
+join public.roles r on r.id = ura.role_id
+where ura.branch_id is null
+  and r.code in ('admin','technician','store_manager','finance_officer')
+  and ura.revoked_at is null;                      -- 0 unless a Super Admin granted globally
+
+-- no client/service-role write surface
+select has_table_privilege('service_role', 'public.user_role_assignments', 'insert'); -- false
 ```
 
 Bootstrap: see `docs/AUTH_SETUP.md` §4. Grant at least two global Super Admins.
 
 ## 10. Audit
 
-`audit_logs` records actor, actor roles, action, resource, branch, before/after JSON, reason,
-request id, IP/user agent, approval id and outcome. Triggers audit role assignments, branches and
-role-permission changes. Updates and deletes are blocked by trigger, and clients have no write
-grant.
+`audit_logs` records actor, actor roles, actor type, AAL, action, resource, branch, before/after
+JSON, reason, request id, IP/user agent, retention class and outcome. Triggers audit role
+assignments, branches, roles, permissions, role-permission mappings, grant rules, conflict rules,
+approval requests, approval limits, staff profiles and profile phone changes. Updates, deletes and
+TRUNCATE are blocked by trigger, and clients have no write grant. The IP, user-agent and request id
+come from PostgREST request headers; direct SQL writes may legitimately leave them NULL.
 
-Retention proposal: 7 years for financial records, at least 2 years for security events, subject to
-legal review under Tanzania's Personal Data Protection Act 2022.
+Retention policy: 7 years for `financial` records, at least 2 years for `security` events, subject
+to legal review under Tanzania's Personal Data Protection Act 2022. Export to an external WORM/hash-
+chained sink remains an open infrastructure item.
 
 ## 11. Open decisions
 
@@ -260,5 +306,15 @@ legal review under Tanzania's Personal Data Protection Act 2022.
 3. Whether an Admin may grant Store Manager/Technician, or all grants remain Super Admin only.
 4. Whether high-risk combinations are flagged (current) or blocked outright.
 5. AAL2 rollout: enable phone MFA before staff roles are granted.
-6. Profile branch scoping: profiles are currently readable by any staff member at AAL2 because
-   customers are not branch-bound. Revisit when customer/order branch ownership is defined.
+6. Profile branch scoping: direct profile reads remain broad for `/admin/users`; use the masked
+   `staff_customer_directory` for new surfaces and revisit when customer/order branch ownership is
+   defined.
+7. Refund/estimate amounts per role and currency (the table and checker exist; seed values are
+   Founder/CTO input).
+8. Actual RLS policies on `repairs`, `orders`, `inventory` and future `refunds` tables using the
+   helpers above.
+9. External audit sink and hash chain.
+
+Security status after the corrective chain: **locally corrected and test-covered, but not
+production-verified**. No migration has been applied to Supabase. See
+`docs/RBAC_FIX_MAPPING.md`, `docs/RBAC_TESTING.md` and `docs/RBAC_RESIDUAL_RISKS.md`.

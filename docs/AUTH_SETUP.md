@@ -12,9 +12,14 @@ Apply the migrations in this order in Supabase **SQL Editor** → **New query**,
 1. `supabase/migrations/20261028120000_auth_roles_profiles.sql` — profiles and the legacy role table.
 2. `supabase/migrations/20261109120000_rbac_schema.sql` — branches, roles, permissions, assignments, approvals and audit.
 3. `supabase/migrations/20261109121000_rbac_seed.sql` — the six approved roles, the permission catalogue and the role matrix.
-4. `supabase/migrations/20261109122000_rbac_access.sql` — helper functions, RLS, audit triggers, the role-assignment guard and the cutover to `user_role_assignments`.
+4. `supabase/migrations/20261109121500_rbac_legacy_backup.sql` — snapshot `user_roles` before the cutover.
+5. `supabase/migrations/20261109122000_rbac_access.sql` — base helper functions, RLS, audit triggers, the role-assignment guard and the cutover to `user_role_assignments`.
+6. `supabase/migrations/20261128120000_rbac_scope_hardening.sql` — explicit role scope, AAL2 consistency, masked customer directory.
+7. `supabase/migrations/20261128121000_rbac_workflow_hardening.sql` — approval integrity, secure RPCs, service-role write lockout, Super Admin quorum.
+8. `supabase/migrations/20261128122000_rbac_audit_and_integrity_hardening.sql` — full audit coverage, approval-limit structure, ticket helper, membership-oracle removal.
+9. `supabase/migrations/20261128123000_rbac_cutover_remediation.sql` — repair migrated staff rows from the snapshot. **Before this step**, populate `public.user_roles_legacy.branch_id` and `mapped = true` for every legacy `admin`/`technician` row.
 
-The RBAC access migration **replaces `public.user_roles`** with `user_role_assignments`. It also installs the AAL2 profile rules that `20261028130000_require_aal2_for_roles.sql` previously provided. That older AAL2 migration is **superseded**: if it has not been applied yet, do not apply it after step 4 — it targets the table that step 4 drops. If it is already applied, step 4 replaces the profile policies safely.
+The RBAC access migration **replaces `public.user_roles`** with `user_role_assignments`. The older `20261028130000_require_aal2_for_roles.sql` is **superseded**: apply it before step 2 only if it has not already been applied; never apply it after step 5 because it targets the dropped `user_roles` table. `docs/RBAC_MIGRATION_PLAN.md` has the full dependency and rollback plan.
 
 `docs/RBAC.md` is the design of record: roles, permission matrix, branch model and the bootstrap SQL for the first Super Admin.
 
@@ -169,19 +174,25 @@ account and approved templates.
    on conflict (code) do nothing;
    ```
 
-4. Grant the **Super Admin** role globally. Change the email to yours:
+4. Grant the **Super Admin** role globally. Change the email to yours. The guard rejects
+   null-actor writes unless an operator explicitly opens a transaction-scoped bootstrap window:
 
    ```sql
+   begin;
+   select set_config('app.rbac_bootstrap', 'on', true);
+
    insert into public.user_role_assignments (user_id, role_id, branch_id, reason)
    select u.id, r.id, null, 'Bootstrap owner account'
    from auth.users u
    join public.roles r on r.code = 'super_admin'
    where u.email = 'your-email@example.com'
    on conflict do nothing;
+
+   commit;
    ```
 
-5. Grant a **second** Super Admin the same way. The last active Super Admin cannot be revoked, so
-   at least two are required for continuity.
+5. Grant a **second** Super Admin the same way. At least two active global Super Admins must remain;
+   the database rejects the revocation or deletion that would leave fewer than two.
 6. Sign out and sign in again. You will now see the Admin dashboard link.
 
 `branch_id = null` means **global**. Only a Super Admin may hold or create a global assignment.
@@ -203,6 +214,9 @@ Ask the technician, store manager or finance officer to register on the website 
 email. Then run the grant with their branch:
 
 ```sql
+begin;
+select set_config('app.rbac_bootstrap', 'on', true);
+
 insert into public.user_role_assignments (user_id, role_id, branch_id, reason)
 select u.id, r.id, b.id, 'Initial staff grant'
 from auth.users u
@@ -210,7 +224,13 @@ join public.roles r on r.code = 'technician'   -- or store_manager, finance_offi
 join public.branches b on b.code = 'dar-es-salaam'
 where u.email = 'staff@example.com'
 on conflict do nothing;
+
+commit;
 ```
+
+After bootstrap, use the secure RPC workflow instead of direct SQL: `app.request_role(...)`,
+`app.decide_role_request(...)` (global Super Admin only), `app.assign_role(...)` and
+`app.revoke_role(...)`. Approvals are independent, expire after 7 days and are single-use.
 
 Nobody can give themselves staff access from the website. A staff member keeps the **customer**
 baseline role, so they can still use their own account, orders and repairs. Multiple roles are
@@ -241,7 +261,7 @@ additive; a technician may also be a store manager, with each role scoped to its
 | Signed in, but there is no Admin/Technician link | The RBAC migration is not applied, the role has not been granted, or staff reads are blocked without AAL2 | Run §1, grant the role in §4–5, and finish §3 before granting staff roles |
 | “Continue with Facebook” is missing | Facebook is not enabled on the Supabase project | The button is hidden by design until §2 (Facebook) is configured |
 | Facebook returns to the site with an error | The Meta callback or Supabase redirect URL is wrong | Recheck the callback and redirect URLs in §2 |
-| `/admin/users` shows a setup card | `profiles`, `roles` or `user_role_assignments` is missing | Apply all four migrations in §1, then reload |
+| `/admin/users` shows a setup card | `profiles`, `roles` or `user_role_assignments` is missing | Apply the full nine-migration chain in §1, then reload |
 | `/admin/users` loads but lists no roles | Staff reads need AAL2, or the role grant is missing | Finish phone MFA (§3), then check `user_role_assignments` for an active row |
 | “Too many attempts or emails sent” | Supabase Auth rate limit, including email sends | Wait a few minutes; for repeated testing use test phone numbers (§3) and a real SMTP sender |
 
